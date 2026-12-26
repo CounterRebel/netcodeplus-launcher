@@ -35,6 +35,13 @@ verifiable end to end** (no bundled secrets, no telemetry, source public), so
 
 - **Sign in to UT4** against the community master server, so you don't need the
   in-game login window. Standard Epic-style OAuth.
+- **Friends and match joining** — load the friends list on demand in the signed-in
+  account card, see server-reported match presence and trust, and join through
+  the launcher's normal connect flow. Friends data and join requests use only the
+  UT4 master server.
+- **Optional Convergence voice add-on** *(Windows)* — when offered by the signed
+  manifest, install the signed voice SDK and speaking overlay with evidence-backed
+  restore, then opt in to launcher-managed voice for a game session.
 - **Detect your install and launch** with your preferred profile, process
   priority, and CPU affinity — one click.
 - **Don't have UT4 yet?** Pull the full community game installer straight from the
@@ -162,10 +169,13 @@ feature you're using needs it.
   live in a local `state.json`. Your login **refresh token** is kept in the
   **Windows Credential Manager** — never in a file, never synced to OneDrive —
   and your **password is never stored** at all.
-- **What it talks to, and when.** The UT4 master server (sign-in + server
-  browser), ut4stats.com (your stats + News), the PUG bot over HTTPS (only if
+- **What it talks to, and when.** The UT4 master server (sign-in, server
+  browser, on-demand friends, player-name resolution, match presence, and friend
+  joins), ut4stats.com (your stats + News), the PUG bot over HTTPS (only if
   you've set a PUG token), GitHub (update checks), and PG's server plus the UT99
-  download hosts (only when you use the UT99 tab). The UT2004 tab asks the
+  download hosts (only when you use the UT99 tab). The optional Convergence add-on
+  contacts its signed package host only when you install it and its ticket service
+  only when launcher-managed voice is enabled. The UT2004 tab asks the
   community's UT2004 servers while it is open, 333networks' public server list
   and the busy servers on it while its Servers page is, and TAMPro only with a token.
 - **No tracking.** Nothing is sold, shared, or aggregated; there is no server
