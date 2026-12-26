@@ -37,6 +37,13 @@ tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Voice-enrollment opt-in path: async task orchestration + renewal timers
+# (voice_worker.rs / commands::launch_game_with_voice), a random session id
+# (auth.rs's voice session), and the worker's self-respawn ticket nonce.
+tokio = { workspace = true, features = ["sync", "time"] }
+getrandom = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
 # Discord Rich Presence (opt-in, presence-only). Pure-Rust IPC client to the
 # local Discord app — no native Game SDK. See src/presence.rs.
 discord-rich-presence = "0.2"
@@ -105,7 +112,10 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Registry",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

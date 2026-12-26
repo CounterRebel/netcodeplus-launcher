@@ -13,6 +13,15 @@
 //!
 //! Endpoints/clients/lifetimes verified against the timiimit/UT4MasterServer
 //! source; the launch-arg convention confirmed by timiimit directly.
+//!
+//! The functions above the `--- Convergence voice (opt-in) ---` marker are
+//! unmodified from upstream `main` (byte-for-byte, except the one forced
+//! `..Default::default()` noted on [`ut4_prepare_launch`]'s return value, which
+//! changes zero behavior/JSON output). Everything below that marker is new,
+//! additive, opt-in voice-enrollment code; it never wraps the functions above
+//! it in any new cross-process lock, and it duplicates small bits of logic
+//! (its own session refresh, its own session-lock acquisition) rather than
+//! sharing a helper with the unmodified functions above.
 
 use serde::Serialize;
 
@@ -89,7 +98,7 @@ pub struct Ut4Auth {
 }
 
 /// What a launch needs to authenticate the game without the in-game window.
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct Ut4LaunchAuth {
     /// `-AUTH_LOGIN` value.
     pub username: String,
@@ -100,6 +109,13 @@ pub struct Ut4LaunchAuth {
     /// stored session predates account-id capture (the user must re-login once);
     /// the frontend omits the arg when this is empty.
     pub account_id: String,
+    /// Voice renewal identity, present only for a voice-enabled launch (see
+    /// `ut4_prepare_voice_launch`). Always `None` for the plain `ut4_prepare_launch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_session_id: Option<String>,
+    /// Voice ticket expiry in Unix seconds, present only for a voice launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_expires_at: Option<u64>,
 }
 
 fn keyring_entry() -> Result<keyring::Entry, String> {
@@ -293,6 +309,12 @@ pub fn ut4_logout(app: tauri::AppHandle) -> Result<(), String> {
 /// Returns the `RELOGIN_REQUIRED` error when there is no stored token or the
 /// refresh is rejected (expired/revoked >~20 days) — the frontend then prompts
 /// for the password and calls [`ut4_login`] before retrying the launch.
+///
+/// NOTE: the `..Default::default()` on the return value is the one line this
+/// function needed to compile once `Ut4LaunchAuth` grew the two new, always-`None`
+/// here, voice fields below. It changes no behavior and no JSON output (both new
+/// fields are `skip_serializing_if = "Option::is_none"`); every other line of
+/// this function is byte-for-byte identical to upstream `main`.
 #[tauri::command]
 pub async fn ut4_prepare_launch(app: tauri::AppHandle) -> Result<Ut4LaunchAuth, String> {
     let refresh = load_refresh()?.ok_or_else(|| RELOGIN.to_string())?;
@@ -336,6 +358,7 @@ pub async fn ut4_prepare_launch(app: tauri::AppHandle) -> Result<Ut4LaunchAuth, 
         // Empty string when not captured (pre-account-id-capture session);
         // the frontend then omits `-epicuserid` rather than send it empty.
         account_id: st.ut4_account_id.unwrap_or_default(),
+        ..Default::default()
     })
 }
 
@@ -451,4 +474,382 @@ pub async fn resolve_player_names(ids: Vec<String>) -> Result<Vec<PlayerName>, S
             name: a.display_name,
         })
         .collect())
+}
+
+// --- Convergence voice (opt-in) ---
+//
+// Everything below is new. It never touches the functions above: it keeps its
+// own session-lock acquisition (`lock_voice_session`, distinct from any shared
+// helper) and its own token-refresh path (`refresh_session_token_for_voice`,
+// using `ncp_net::Client::credential_client()` rather than modifying
+// `post_token`/`mint_exchange`). `ut4_prepare_voice_launch` deliberately does
+// not share a helper with `ut4_prepare_launch` — some duplication here is
+// intentional, to keep the unmodified command's body untouched.
+
+const VOICE_SESSION_USER: &str = "ut4-voice-session-id";
+
+// Access only while holding session.lock, including on sign-in and sign-out.
+fn voice_session_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, VOICE_SESSION_USER)
+        .map_err(|error| format!("could not open the voice session identity: {error}"))
+}
+
+fn load_voice_session() -> Result<Option<String>, String> {
+    match voice_session_entry()?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(format!(
+            "could not read the voice session identity: {error}"
+        )),
+    }
+}
+
+/// Invalidate the stored voice session identity, forcing a fresh one on the
+/// next `ut4_prepare_voice_launch`. Not yet wired to a command in this
+/// backend-only PR (there is no UI toggle/logout path for voice yet — see the
+/// module doc); kept `pub(crate)` and allowed dead code so the behaviour is
+/// available the moment such a command is added, without another auth.rs change.
+#[allow(dead_code)]
+pub(crate) fn clear_voice_session() -> Result<(), String> {
+    match voice_session_entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(format!("could not invalidate the voice session: {error}")),
+    }
+}
+
+fn current_or_new_voice_session() -> Result<String, String> {
+    if let Some(value) = load_voice_session()? {
+        validate_voice_session(&value, Some(&value))?;
+        return Ok(value);
+    }
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| format!("could not create the voice session identity: {error}"))?;
+    let value = uuid::Builder::from_random_bytes(random)
+        .into_uuid()
+        .to_string();
+    voice_session_entry()?
+        .set_password(&value)
+        .map_err(|error| format!("could not save the voice session identity: {error}"))?;
+    Ok(value)
+}
+
+fn validate_voice_session(expected: &str, current: Option<&str>) -> Result<(), String> {
+    if uuid::Uuid::parse_str(expected).is_err() || current != Some(expected) {
+        return Err("The account session changed; voice renewal stopped.".into());
+    }
+    Ok(())
+}
+
+fn verify_voice_account(expected: &str, actual: &str) -> Result<(), String> {
+    if expected.len() != 32
+        || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+        || actual.len() != 32
+        || !actual.bytes().all(|b| b.is_ascii_hexdigit())
+        || !expected.eq_ignore_ascii_case(actual)
+    {
+        return Err(
+            "The active account could not be verified. Sign in again before launching voice."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+// A refresh token is rotated on use; serialize voice-path participants (both
+// other voice-path operations in this process, and other processes) against
+// each other. Never used by/shared with the unmodified functions above.
+async fn lock_voice_session(
+    app: &tauri::AppHandle,
+) -> Result<crate::session_lock::SessionLockGuard, String> {
+    let path = state_path(app)?.with_file_name("session.lock");
+    crate::session_lock::acquire(path).await
+}
+
+fn refresh_error_voice(error: ncp_net::NetError) -> String {
+    match error {
+        ncp_net::NetError::HttpStatus { status, .. } if (400..500).contains(&status) => {
+            clear_refresh();
+            RELOGIN.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// POST a form to the token endpoint, same as [`post_token`] but over the
+/// stricter `credential_client()` (https-only, no redirects) used for every new
+/// voice-path network call.
+async fn post_token_voice(form: &[(&str, &str)]) -> Result<String, ncp_net::NetError> {
+    let client = ncp_net::Client::credential_client()?;
+    ncp_net::post_form(
+        &client,
+        TOKEN_URL,
+        &[("authorization", LAUNCHER_BASIC)],
+        form,
+        RESP_MAX,
+    )
+    .await
+}
+
+/// Exchange an access token for a one-shot exchange code, same as
+/// [`mint_exchange`] but over `credential_client()`.
+async fn mint_exchange_voice(access_token: &str) -> Result<String, String> {
+    let client = ncp_net::Client::credential_client().map_err(|e| e.to_string())?;
+    let bearer = format!("Bearer {access_token}");
+    let body = ncp_net::fetch_text_with_headers(
+        &client,
+        EXCHANGE_URL,
+        &[("authorization", &bearer)],
+        RESP_MAX,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let resp: ExchangeResponse =
+        serde_json::from_str(&body).map_err(|e| format!("bad exchange response: {e}"))?;
+    if resp.code.is_empty() {
+        return Err("master server returned no exchange code".into());
+    }
+    Ok(resp.code)
+}
+
+async fn refresh_session_token_for_voice() -> Result<TokenResponse, String> {
+    let refresh = load_refresh()?.ok_or_else(|| RELOGIN.to_string())?;
+    let body = post_token_voice(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+        .await
+        .map_err(refresh_error_voice)?;
+    let tok: TokenResponse =
+        serde_json::from_str(&body).map_err(|e| format!("bad token response: {e}"))?;
+    if tok.access_token.is_empty() {
+        return Err(RELOGIN.to_string());
+    }
+    if !tok.refresh_token.is_empty() {
+        store_refresh(&tok.refresh_token)
+            .map_err(|e| format!("could not save the refreshed account session: {e}"))?;
+    }
+    Ok(tok)
+}
+
+fn verify_current_voice_account(path: &std::path::Path, expected: &str) -> Result<(), String> {
+    let current = ncp_host::state::read(path)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let account = current.ut4_account_id.as_deref().ok_or_else(|| {
+        "The active account changed during voice setup. Sign in and try again.".to_string()
+    })?;
+    verify_voice_account(expected, account)
+}
+
+async fn enroll_current_voice(
+    path: &std::path::Path,
+    expected: &str,
+    tok: &TokenResponse,
+) -> Result<crate::voice_enroll::VoiceEnrollment, String> {
+    verify_voice_account(expected, &tok.account_id)?;
+    verify_current_voice_account(path, expected)?;
+    crate::voice_enroll::prepare_voice_configuration()?;
+    let enrollment_code = mint_exchange_voice(&tok.access_token).await?;
+    let expires_at = crate::voice_enroll::enroll_voice_ticket(&enrollment_code, expected).await?;
+    verify_current_voice_account(path, expected)?;
+    Ok(expires_at)
+}
+
+/// Enroll voice for the selected account, mint fresh launch credentials, and
+/// hand back the same shape as [`ut4_prepare_launch`] plus the voice fields.
+/// Independent of `ut4_prepare_launch` by design (see the module doc above):
+/// this duplicates the refresh/exchange steps rather than sharing a helper.
+#[tauri::command]
+pub async fn ut4_prepare_voice_launch(app: tauri::AppHandle) -> Result<Ut4LaunchAuth, String> {
+    let _session = lock_voice_session(&app).await?;
+    let tok = refresh_session_token_for_voice().await?;
+    let path = state_path(&app)?;
+    let st = ncp_host::state::read(&path)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let username = st.ut4_username.clone().ok_or_else(|| RELOGIN.to_string())?;
+    let account_id = st.ut4_account_id.clone().ok_or_else(|| {
+        "Convergence requires a verified account ID. Sign in again before launching.".to_string()
+    })?;
+    let enrollment = enroll_current_voice(&path, &account_id, &tok).await?;
+    let voice_session_id = current_or_new_voice_session()?;
+    let exchange_code = mint_exchange_voice(&tok.access_token).await?;
+
+    Ok(Ut4LaunchAuth {
+        username,
+        exchange_code,
+        account_id,
+        voice_session_id: Some(voice_session_id),
+        voice_expires_at: Some(enrollment.expires_at),
+    })
+}
+
+#[derive(Debug)]
+pub(crate) enum VoiceSessionError {
+    Ended(String),
+    Unavailable(String),
+}
+
+impl VoiceSessionError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Ended(message) | Self::Unavailable(message) => message,
+        }
+    }
+}
+
+fn check_voice_session_locked(
+    path: &std::path::Path,
+    account_id: &str,
+    session_id: &str,
+) -> Result<(), VoiceSessionError> {
+    let current = ncp_host::state::read(path)
+        .map_err(|error| VoiceSessionError::Unavailable(error.to_string()))?
+        .unwrap_or_default();
+    let account = current.ut4_account_id.as_deref().ok_or_else(|| {
+        VoiceSessionError::Ended(
+            "The active account changed during voice setup. Sign in and try again.".into(),
+        )
+    })?;
+    verify_voice_account(account_id, account).map_err(VoiceSessionError::Ended)?;
+    let session = load_voice_session().map_err(VoiceSessionError::Unavailable)?;
+    validate_voice_session(session_id, session.as_deref()).map_err(VoiceSessionError::Ended)?;
+    if load_refresh()
+        .map_err(VoiceSessionError::Unavailable)?
+        .is_none()
+    {
+        return Err(VoiceSessionError::Ended(
+            "The account session ended; voice renewal stopped.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read-only check, serialized with account changes; it does not refresh tokens.
+/// Used only by `voice_worker.rs`'s background renewal thread.
+pub(crate) async fn check_voice_session(
+    path: &std::path::Path,
+    account_id: &str,
+    session_id: &str,
+) -> Result<(), VoiceSessionError> {
+    let _session = crate::session_lock::acquire_with_timeout(
+        path.with_file_name("session.lock"),
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .map_err(VoiceSessionError::Unavailable)?;
+    check_voice_session_locked(path, account_id, session_id)
+}
+
+/// Renew only voice credentials for the account and session that launched the
+/// game. Serializes refresh-token rotation; never mints a game exchange code.
+/// Used only by `voice_worker.rs`'s background renewal thread.
+pub(crate) async fn renew_voice_ticket(
+    path: &std::path::Path,
+    account_id: &str,
+    session_id: &str,
+) -> Result<u64, String> {
+    let _session = crate::session_lock::acquire(path.with_file_name("session.lock")).await?;
+    check_voice_session_locked(path, account_id, session_id)
+        .map_err(VoiceSessionError::into_message)?;
+    let tok = refresh_session_token_for_voice().await?;
+    enroll_current_voice(path, account_id, &tok)
+        .await
+        .map(|enrollment| enrollment.expires_at)
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+
+    #[test]
+    fn validate_voice_session_accepts_matching_uuid() {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(validate_voice_session(&id, Some(&id)).is_ok());
+    }
+
+    #[test]
+    fn validate_voice_session_rejects_mismatch() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        assert!(validate_voice_session(&id, Some(&other)).is_err());
+    }
+
+    #[test]
+    fn validate_voice_session_rejects_missing_current() {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(validate_voice_session(&id, None).is_err());
+    }
+
+    #[test]
+    fn validate_voice_session_rejects_non_uuid_expected() {
+        assert!(validate_voice_session("not-a-uuid", Some("not-a-uuid")).is_err());
+    }
+
+    #[test]
+    fn verify_voice_account_accepts_matching_hex_ids_case_insensitively() {
+        let id_lower = "0123456789abcdef0123456789abcdef";
+        let id_upper = "0123456789ABCDEF0123456789ABCDEF";
+        assert!(verify_voice_account(id_lower, id_upper).is_ok());
+    }
+
+    #[test]
+    fn verify_voice_account_rejects_mismatched_ids() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "11111111111111111111111111111111";
+        assert!(verify_voice_account(a, b).is_err());
+    }
+
+    #[test]
+    fn verify_voice_account_rejects_non_hex_or_wrong_length() {
+        assert!(verify_voice_account(
+            "not-hex-not-hex-not-hex-not-hexx",
+            "not-hex-not-hex-not-hex-not-hexx"
+        )
+        .is_err());
+        assert!(verify_voice_account("abc", "abc").is_err());
+    }
+
+    #[test]
+    fn ut4_launch_auth_default_has_no_voice_fields() {
+        let auth = Ut4LaunchAuth {
+            username: "p".into(),
+            exchange_code: "c".into(),
+            account_id: "a".into(),
+            ..Default::default()
+        };
+        assert_eq!(auth.voice_session_id, None);
+        assert_eq!(auth.voice_expires_at, None);
+    }
+
+    #[test]
+    fn ut4_launch_auth_omits_voice_fields_from_json_when_absent() {
+        let auth = Ut4LaunchAuth {
+            username: "p".into(),
+            exchange_code: "c".into(),
+            account_id: "a".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&auth).unwrap();
+        assert!(!json.contains("voice_session_id"));
+        assert!(!json.contains("voice_expires_at"));
+    }
+
+    #[test]
+    fn ut4_launch_auth_includes_voice_fields_in_json_when_present() {
+        let auth = Ut4LaunchAuth {
+            username: "p".into(),
+            exchange_code: "c".into(),
+            account_id: "a".into(),
+            voice_session_id: Some("s".into()),
+            voice_expires_at: Some(42),
+        };
+        let json = serde_json::to_string(&auth).unwrap();
+        assert!(json.contains("voice_session_id"));
+        assert!(json.contains("voice_expires_at"));
+    }
+
+    // current_or_new_voice_session() touches the real OS keyring; not exercised
+    // here to keep this suite hermetic/CI-friendly. Its pure validation logic is
+    // covered by the validate_voice_session tests above. clear_voice_session()
+    // is `#[allow(dead_code)]` at its definition (see there) since it is not
+    // yet wired to any command in this backend-only PR.
 }

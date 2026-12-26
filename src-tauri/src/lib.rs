@@ -14,10 +14,13 @@ mod gaming_mode;
 mod installer;
 mod presence;
 mod servers;
+mod session_lock;
 mod trust_root;
 mod updates;
 #[cfg(feature = "ut99")]
 mod ut99;
+mod voice_enroll;
+mod voice_worker;
 mod webview2;
 
 /// Whether this build carries the UT99 tab, so the front end can decide whether
@@ -29,6 +32,7 @@ fn ut99_enabled() -> bool {
 }
 
 pub use elevated::{run_elevated_install, run_elevated_install_openal, run_elevated_install_ut4ac};
+pub use voice_worker::run_voice_launch_worker;
 
 /// If we were relaunched by the verified self-update
 /// ([`crate::updates::download_and_apply_launcher_update`]), the previous
@@ -424,6 +428,11 @@ pub fn run() {
             auth::ut4_logout,
             auth::ut4_prepare_launch,
             auth::ut4_env_auth_supported,
+            auth::ut4_prepare_voice_launch,
+            commands::launch_game_with_voice,
+            commands::voice_launch_status,
+            commands::set_convergence_voice_enabled,
+            commands::set_convergence_friends_enabled,
             anticheat::anticheat_status,
             anticheat::anticheat_install,
             anticheat::anticheat_uninstall,

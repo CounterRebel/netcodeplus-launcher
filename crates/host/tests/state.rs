@@ -130,6 +130,8 @@ fn sample_state() -> LauncherState {
         }),
         linux_gpu_accel: Some(true),
         linux_gaming_mode: Some(true),
+        convergence_voice_enabled: false,
+        convergence_friends_enabled: false,
     }
 }
 

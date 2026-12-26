@@ -25,6 +25,12 @@ fn main() {
     if args.iter().any(|a| a == "--elevated-install-ut4ac") {
         std::process::exit(netcodeplus_launcher_lib::run_elevated_install_ut4ac(&args));
     }
+    // Opt-in Convergence voice launch worker: a headless helper spawned only by
+    // `launch_game_with_voice`, never by a normal launch. See
+    // `voice_worker::run_voice_launch_worker`.
+    if args.iter().any(|a| a == "--voice-launch-worker") {
+        std::process::exit(netcodeplus_launcher_lib::run_voice_launch_worker());
+    }
 
     netcodeplus_launcher_lib::run()
 }

@@ -271,6 +271,19 @@ pub struct LauncherState {
     /// `Some(false)`/`None` (the default) = off. Read at game-launch time.
     #[serde(default)]
     pub linux_gaming_mode: Option<bool>,
+
+    /// Convergence voice: opt-in flag gating the new voice-enrollment launch
+    /// path (`launch_game_with_voice`). Defaults to `false` (off) so existing
+    /// state files and fresh installs never enable voice implicitly. Flip via
+    /// `set_convergence_voice`.
+    #[serde(default)]
+    pub convergence_voice_enabled: bool,
+
+    /// Convergence friends: opt-in flag for the (separate) friends-list
+    /// feature. Requires `convergence_voice_enabled` to also be `true`; see
+    /// `set_convergence_friends`. Defaults to `false`.
+    #[serde(default)]
+    pub convergence_friends_enabled: bool,
 }
 
 /// Onboarding / feature-discovery persisted state. See [`LauncherState::onboarding`].
@@ -414,6 +427,8 @@ impl Default for LauncherState {
             linux_launch: None,
             linux_gpu_accel: None,
             linux_gaming_mode: None,
+            convergence_voice_enabled: false,
+            convergence_friends_enabled: false,
         }
     }
 }
@@ -431,6 +446,27 @@ impl LauncherState {
         } else {
             false
         }
+    }
+
+    /// Enable/disable the opt-in Convergence voice-enrollment feature.
+    /// Disabling voice force-disables friends too, since friends requires
+    /// voice to be on (see `set_convergence_friends`).
+    pub fn set_convergence_voice(&mut self, enabled: bool) {
+        self.convergence_voice_enabled = enabled;
+        if !enabled {
+            self.convergence_friends_enabled = false;
+        }
+    }
+
+    /// Enable/disable the opt-in Convergence friends-list feature. Requires
+    /// `convergence_voice_enabled` to already be `true`; returns an error and
+    /// leaves state unchanged otherwise.
+    pub fn set_convergence_friends(&mut self, enabled: bool) -> std::result::Result<(), &'static str> {
+        if enabled && !self.convergence_voice_enabled {
+            return Err("convergence friends requires convergence voice to be enabled first");
+        }
+        self.convergence_friends_enabled = enabled;
+        Ok(())
     }
 }
 
@@ -576,5 +612,46 @@ mod tests {
         assert!(ob.completed || ob.first_run_resolved || !ob.seen.is_empty());
         ob.reset();
         assert_eq!(ob, OnboardingState::default());
+    }
+
+    #[test]
+    fn convergence_voice_and_friends_default_to_false() {
+        let state = LauncherState::default();
+        assert!(!state.convergence_voice_enabled);
+        assert!(!state.convergence_friends_enabled);
+    }
+
+    #[test]
+    fn convergence_voice_and_friends_default_to_false_for_old_state_files() {
+        let state: LauncherState = serde_json::from_str(r#"{"channel":"stable"}"#).unwrap();
+        assert!(!state.convergence_voice_enabled);
+        assert!(!state.convergence_friends_enabled);
+    }
+
+    #[test]
+    fn set_convergence_friends_requires_voice_enabled_first() {
+        let mut state = LauncherState::default();
+        assert_eq!(
+            state.set_convergence_friends(true),
+            Err("convergence friends requires convergence voice to be enabled first")
+        );
+        assert!(!state.convergence_friends_enabled);
+
+        state.set_convergence_voice(true);
+        assert!(state.set_convergence_friends(true).is_ok());
+        assert!(state.convergence_friends_enabled);
+    }
+
+    #[test]
+    fn disabling_convergence_voice_force_disables_friends() {
+        let mut state = LauncherState::default();
+        state.set_convergence_voice(true);
+        state.set_convergence_friends(true).unwrap();
+        assert!(state.convergence_voice_enabled);
+        assert!(state.convergence_friends_enabled);
+
+        state.set_convergence_voice(false);
+        assert!(!state.convergence_voice_enabled);
+        assert!(!state.convergence_friends_enabled);
     }
 }
