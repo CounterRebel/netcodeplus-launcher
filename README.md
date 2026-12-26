@@ -41,7 +41,9 @@ verifiable end to end** (no bundled secrets, no telemetry, source public), so
   UT4 master server.
 - **Optional Convergence voice add-on** *(Windows)* — when offered by the signed
   manifest, install the signed voice SDK and speaking overlay with evidence-backed
-  restore, then opt in to launcher-managed voice for a game session.
+  restore. Launcher-managed voice enrollment is currently unavailable; the game
+  still launches normally, and an independently configured add-on may connect on
+  its own.
 - **Detect your install and launch** with your preferred profile, process
   priority, and CPU affinity — one click.
 - **Don't have UT4 yet?** Pull the full community game installer straight from the
@@ -174,9 +176,10 @@ feature you're using needs it.
   joins), ut4stats.com (your stats + News), the PUG bot over HTTPS (only if
   you've set a PUG token), GitHub (update checks), and PG's server plus the UT99
   download hosts (only when you use the UT99 tab). The optional Convergence add-on
-  contacts its signed package host only when you install it and its ticket service
-  only when launcher-managed voice is enabled. The UT2004 tab asks the
-  community's UT2004 servers while it is open, 333networks' public server list
+  contacts its signed package host only when you install it. The current launcher
+  does not contact the Convergence ticket service; the disabled opt-in enrollment
+  path would contact it. The UT2004 tab asks the community's UT2004 servers while
+  it is open, 333networks' public server list
   and the busy servers on it while its Servers page is, and TAMPro only with a token.
 - **No tracking.** Nothing is sold, shared, or aggregated; there is no server
   that receives usage data, and there are no third-party trackers.
